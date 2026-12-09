@@ -105,7 +105,19 @@ export async function checkInventory(bench) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
-    process.stdout.write(JSON.stringify(await withBench(checkInventory)) + '\n');
+    const legacy = await withBench((bench) => checkInventory(bench), { generation: 'legacy' });
+    const next = await withBench((bench) => checkInventory(bench), { generation: 'next' });
+    // The top-level report keeps the original single-bench shape (legacy);
+    // `generations` additionally carries both self-built bench generations.
+    const report = {
+      reference: legacy.reference,
+      images: legacy.images,
+      generations: [
+        { generation: 'legacy', reference: legacy.reference, images: legacy.images },
+        { generation: 'next', reference: next.reference, images: next.images },
+      ],
+    };
+    process.stdout.write(JSON.stringify(report) + '\n');
   } catch (error) {
     process.stderr.write(error.message + '\n');
     process.exitCode = 1;

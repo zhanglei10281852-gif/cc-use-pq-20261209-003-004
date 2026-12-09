@@ -1,22 +1,18 @@
 import { functionAt, hex, parseElf, symbolByName } from './elf.js';
 import { need } from '../error.js';
-
-const commissionSymbols = {
-  controller: [
-    { name: 'live_state', type: 'object' },
-    { name: 'local_reserve', type: 'function' },
-  ],
-  fresh: [{ name: 'fresh_profile', type: 'function' }],
-  quiet: [{ name: 'quiet_profile', type: 'function' }],
-};
+import { GENERATIONS, LEGACY } from '../bench/generations.js';
 
 export function parseInventory(bench) {
-  need(Array.isArray(bench.images) && bench.images.length === Object.keys(commissionSymbols).length,
-    'ELF', 'Unexpected commissioning artifact inventory');
+  // Evidence fixtures and older callers pass a bare image list; those are
+  // always interpreted as the original legacy commissioning inventory.
+  const profile = bench.profile ?? GENERATIONS[LEGACY];
+  const expectedRoles = Object.keys(profile.symbols);
+  need(Array.isArray(bench.images) && bench.images.length === expectedRoles.length,
+    'ELF', 'Unexpected commissioning artifact inventory for bench generation ' + profile.id);
   const roles = new Set();
   const inventory = bench.images.map((artifact) => {
-    need(Object.hasOwn(commissionSymbols, artifact.role) && !roles.has(artifact.role),
-      'ELF', 'Unknown or repeated commissioning image role');
+    need(Object.hasOwn(profile.symbols, artifact.role) && !roles.has(artifact.role),
+      'ELF', 'Unknown or repeated commissioning image role for generation ' + profile.id);
     roles.add(artifact.role);
     const elf = parseElf(artifact.bytes);
     need(elf.kind === 'dynamic', 'ELF', 'Commissioning artifact must be position-independent');
@@ -56,11 +52,15 @@ function segmentDetails(segment) {
 }
 
 export function inspectInventory(bench) {
+  const profile = bench.profile ?? GENERATIONS[LEGACY];
   return {
     architecture: 'x86-64',
+    generation: profile.id,
+    policy: profile.policy,
+    frameAbi: profile.frameAbi,
     images: parseInventory(bench).map((entry) => {
       const { role, sha256, elf } = entry;
-      const symbols = commissionSymbols[role].map(({ name, type }) => {
+      const symbols = profile.symbols[role].map(({ name, type }) => {
         const symbol = symbolByName(elf, name, type);
         const detail = {
           name,

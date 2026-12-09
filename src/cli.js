@@ -2,9 +2,11 @@ import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { withBench } from './bench/build.js';
+import { checkBasisMode, checkQualityMode, resolveGeneration } from './bench/generations.js';
 import { inspectInventory } from './binary/inventory.js';
 import { compareCases } from './cases/compare.js';
 import { coverage } from './cases/coverage.js';
+import { roster } from './cases/roster.js';
 import { makeCase, Vault } from './cases/vault.js';
 import { captureRun, checkCondition } from './capture/session.js';
 import { attestCase } from './evidence/attest.js';
@@ -12,25 +14,39 @@ import { checkSite } from './evidence/verdict.js';
 import { identifier, need } from './error.js';
 
 const optionsByCommand = {
-  run: ['store', 'id', 'site', 'condition'],
+  run: ['store', 'id', 'site', 'condition', 'generation', 'gen', 'bench', 'firmware', 'quality', 'basis'],
   show: ['store', 'id'],
   compare: ['store', 'baseline', 'candidate'],
   list: ['store', 'after', 'limit'],
   coverage: ['store', 'anchor', 'cap'],
-  inventory: [],
+  inventory: ['generation', 'gen', 'bench', 'firmware'],
   attest: ['store', 'id'],
+  roster: ['store', 'generation', 'gen', 'bench'],
+  duty: ['store', 'generation', 'gen', 'bench'],
+  queue: ['store', 'generation', 'gen', 'bench'],
+  reverify: ['store', 'generation', 'gen', 'bench'],
 };
 
 const help = [
   'Usage: node src/cli.js <command> [options]',
-  '  run     --store DIR --id ID --site nursery|residence --condition normal|draft|blocked',
-  '  show    --store DIR --id ID',
-  '  compare --store DIR --baseline ID --candidate ID',
-  '  list    --store DIR [--after ID] [--limit N]',
-  '  coverage --store DIR --anchor ID [--cap N]',
-  '  inventory',
-  '  attest  --store DIR --id ID',
+  '  run       --store DIR --id ID --site nursery|residence --condition normal|draft|blocked',
+  '            [--generation legacy|next] [--quality valid|invalid|unknown] [--basis recognized|unknown]',
+  '            (--gen/--bench/--firmware are accepted as aliases for --generation)',
+  '  show      --store DIR --id ID',
+  '  compare   --store DIR --baseline ID --candidate ID',
+  '  list      --store DIR [--after ID] [--limit N]',
+  '  coverage  --store DIR --anchor ID [--cap N]',
+  '  inventory [--generation legacy|next]',
+  '  attest    --store DIR --id ID',
+  '  roster    --store DIR [--generation legacy|next]  (duty roster / re-verification queue)',
+  '  duty|queue|reverify  aliases of roster',
 ].join('\n');
+
+const optionalOptions = new Set(['after', 'limit', 'cap', 'generation', 'gen', 'bench', 'firmware', 'quality', 'basis']);
+
+function generationFromValues(values) {
+  return resolveGeneration(values.generation ?? values.gen ?? values.bench ?? values.firmware);
+}
 
 export function parseCommand(args) {
   const [name, ...argv] = args;
@@ -39,8 +55,7 @@ export function parseCommand(args) {
   const { values, tokens } = parseArgs({ args: argv, strict: true, options: definitions, tokens: true });
   need(new Set(tokens.map(({ name }) => name)).size === tokens.length,
     'INPUT', 'Options must appear once at most');
-  const optional = new Set(['after', 'limit', 'cap']);
-  const always = optionsByCommand[name].filter((option) => !optional.has(option));
+  const always = optionsByCommand[name].filter((option) => !optionalOptions.has(option));
   for (const option of always) {
     need(typeof values[option] === 'string' && values[option].trim(), 'INPUT', 'Missing --' + option);
   }
@@ -49,17 +64,27 @@ export function parseCommand(args) {
 
 export async function execute(args) {
   const { name, values } = parseCommand(args);
-  if (name === 'inventory') return withBench(inspectInventory);
+  if (name === 'inventory') {
+    return withBench(inspectInventory, { generation: generationFromValues(values) });
+  }
   const vault = new Vault(values.store);
   if (name === 'attest') {
     const body = await vault.get(values.id);
-    return withBench((bench) => attestCase(body, bench));
+    const generation = body.schema === 'vent-trace/case-2' ||
+      body.verdict?.policy === 'vent-commissioning/2' ? 'next' : 'legacy';
+    return withBench((bench) => attestCase(body, bench), { generation });
   }
   if (name === 'coverage') {
     need(values.cap === undefined || /^\d{1,3}$/.test(values.cap), 'INPUT', 'Invalid coverage scan limit');
     return coverage(vault, { anchor: values.anchor, maxTrials: values.cap === undefined ? undefined : Number(values.cap) });
   }
-  if (name === 'show') return vault.get(values.id);
+  if (name === 'roster' || name === 'duty' || name === 'queue' || name === 'reverify') {
+    return roster(vault, { generation: values.generation ?? values.gen ?? values.bench });
+  }
+  if (name === 'show') {
+    const inspection = await vault.inspect(values.id);
+    return inspection.kind === 'case' ? inspection.body : inspection.report;
+  }
   if (name === 'compare') {
     const [baseline, candidate] = await Promise.all([vault.get(values.baseline), vault.get(values.candidate)]);
     return compareCases(baseline, candidate);
@@ -71,13 +96,17 @@ export async function execute(args) {
   const id = identifier(values.id, 'trial identifier');
   const site = checkSite(values.site);
   const condition = checkCondition(values.condition);
+  const generation = generationFromValues(values);
+  const injections = {};
+  if (values.quality !== undefined) injections.quality = checkQualityMode(values.quality);
+  if (values.basis !== undefined) injections.basis = checkBasisMode(values.basis);
   try {
     await vault.get(id);
     need(false, 'CONFLICT', 'Trial already archived: ' + id);
   } catch (error) {
     if (error.code !== 'NOT_FOUND') throw error;
   }
-  const capture = await withBench((bench) => captureRun(bench, condition));
+  const capture = await withBench((bench) => captureRun(bench, condition, { injections }), { generation });
   return vault.insert(makeCase({ id, site, condition, capture }));
 }
 

@@ -1,25 +1,53 @@
 import { hex } from '../binary/elf.js';
 import { locateProvider, mappingEvidence } from '../binary/maps.js';
-import { exactKeys, identifier, need, whole } from '../error.js';
+import { exactKeys, identifier, need, whole, TraceError } from '../error.js';
 
 export const FRAME_SIZE = 40;
 const MAGIC = 0x544e4556;
 const MAX_U64 = 0xffffffffffffffffn;
 const ROLES = ['controller', 'quiet', 'fresh'];
 
-export function decodeFrame(bytes) {
+export const FRAME_ABI_LEGACY = 1;
+export const FRAME_ABI_NEXT = 2;
+
+// Quality codes emitted by the second-generation firmware at offset 28.
+export const QUALITY_LABELS = Object.freeze({
+  0: 'unknown', // signal absent or explicitly reported as unavailable
+  1: 'valid',   // blockage-judgement observations are reliable
+  2: 'invalid', // observations were reported unreliable
+});
+
+// Registered diagnostic calibers (诊断口径) at offset 30. Any other code is
+// preserved verbatim as an unrecognized basis so reviewers can see the gap.
+export const DIAGNOSTIC_BASES = Object.freeze({
+  1: 'vent-diagnosis/blockage-2',
+});
+export const LEGACY_DIAGNOSTIC_BASIS = 'vent-diagnosis/blockage-1';
+
+export function basisLabel(code) {
+  if (Object.hasOwn(DIAGNOSTIC_BASES, code)) return DIAGNOSTIC_BASES[code];
+  return 'unrecognized:0x' + code.toString(16).padStart(4, '0');
+}
+
+export function readFrameAbi(bytes) {
   need(Buffer.isBuffer(bytes) && bytes.length === FRAME_SIZE, 'FRAME', 'Invalid commissioning frame width');
-  need(bytes.readUInt32LE(0) === MAGIC && bytes.readUInt16LE(4) === 1 &&
-    bytes.readUInt16LE(6) === FRAME_SIZE, 'FRAME', 'Unknown commissioning frame envelope');
+  need(bytes.readUInt32LE(0) === MAGIC, 'FRAME', 'Unknown commissioning frame magic');
+  return bytes.readUInt16LE(4);
+}
+
+export function decodeFrame(bytes) {
+  const abi = readFrameAbi(bytes);
+  const width = bytes.readUInt16LE(6);
+  need(width === FRAME_SIZE, 'FRAME', 'Unknown commissioning frame width');
   const generation = whole(bytes.readUInt32LE(8), 1, 2, 'generation', 'FRAME');
   const ambient = whole(bytes.readInt32LE(12), -500, 800, 'ambient reading', 'FRAME');
   const inlet = whole(bytes.readInt32LE(16), -500, 800, 'inlet reading', 'FRAME');
   const duty = whole(bytes.readInt32LE(20), 0, 100, 'blower duty', 'FRAME');
   const flags = bytes.readUInt32LE(24);
-  need((flags & ~3) === 0 && bytes.readUInt32LE(28) === 0, 'FRAME', 'Unsupported commissioning flag bits');
+  need((flags & ~3) === 0, 'FRAME', 'Unsupported commissioning flag bits');
   const pointer = bytes.readBigUInt64LE(32);
   need(pointer !== 0n, 'FRAME', 'Controller did not select a provider');
-  return {
+  const readings = {
     generation,
     ambient,
     inlet,
@@ -28,6 +56,21 @@ export function decodeFrame(bytes) {
     obstructed: (flags & 2) !== 0,
     pointer,
   };
+  if (abi === FRAME_ABI_LEGACY) {
+    need(bytes.readUInt32LE(28) === 0, 'FRAME', 'Unsupported legacy frame reserved word');
+    return readings;
+  }
+  if (abi === FRAME_ABI_NEXT) {
+    const qualityCode = bytes.readUInt16LE(28);
+    const basisCode = bytes.readUInt16LE(30);
+    need(Object.hasOwn(QUALITY_LABELS, qualityCode), 'FRAME', 'Unsupported observation quality code');
+    return {
+      ...readings,
+      quality: QUALITY_LABELS[qualityCode],
+      basis: basisLabel(basisCode),
+    };
+  }
+  throw new TraceError('FRAME', 'Unknown commissioning frame ABI: ' + abi);
 }
 
 export function interpretSample({ bytes, phase, images, frame, entry }) {

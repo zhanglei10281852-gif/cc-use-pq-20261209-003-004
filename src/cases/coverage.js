@@ -43,6 +43,14 @@ async function classify(vault, wanted, item, result, buckets) {
     result.unreadable.push({ id: item.id, error: item.unreadable });
     return;
   }
+  if (item.unrecognized) {
+    result.unrecognized.push({
+      id: item.id,
+      diagnosticBasis: item.unrecognized.diagnosticBasis,
+      missingEvidence: item.unrecognized.missingEvidence,
+    });
+    return;
+  }
   let body;
   try {
     body = await vault.get(item.id);
@@ -79,12 +87,19 @@ export async function coverage(vault, { anchor, maxTrials = 400 } = {}) {
   const base = await vault.get(anchor);
   const buckets = slots();
   const wanted = { images: inventory(base), policy: base.verdict.policy };
+  const scope = {
+    generation: base.verdict.generation ?? 'legacy',
+    policy: base.verdict.policy,
+    schema: base.schema,
+  };
   const result = {
     anchor,
+    scope,
     ...wanted,
     scanned: 0,
     completeScan: false,
     unreadable: [],
+    unrecognized: [],
     excluded: [],
   };
   let after = '';

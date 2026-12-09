@@ -6,13 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contextualError, need, TraceError } from '../error.js';
+import { generationProfile, resolveGeneration } from './generations.js';
 
 const fixtureDirectory = fileURLToPath(new URL('../../fixtures/native/', import.meta.url));
-const artifacts = [
-  { name: 'quiet.so', source: 'quiet.c', flags: ['-shared', '-fPIC'], role: 'quiet' },
-  { name: 'fresh.so', source: 'fresh.c', flags: ['-shared', '-fPIC'], role: 'fresh' },
-  { name: 'controller', source: 'controller.c', flags: ['-fPIE', '-pie'], role: 'controller' },
-];
 
 function compiler(args, cwd) {
   return new Promise((resolve, reject) => {
@@ -51,26 +47,38 @@ export async function fingerprint(path) {
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), stat: after };
 }
 
-export async function withBench(callback) {
+// Builds one generation of the self-built diagnostic bench in an isolated
+// temporary directory. The legacy generation is the default so archives and
+// callers written for the original commissioning baseline keep working.
+export async function withBench(callback, options = {}) {
   need(process.platform === 'linux' && process.arch === 'x64', 'ENVIRONMENT', 'Linux x86-64 required');
   await access('/usr/bin/gcc', constants.X_OK);
+  const opts = typeof options === 'string' ? { generation: options } : options;
+  const generation = resolveGeneration(opts.generation ?? opts.profile ?? opts.generationId);
+  const profile = generationProfile(generation);
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'vent-trace-'));
   try {
     const version = await compiler(['-dumpfullversion'], fixtureDirectory);
     need(version === '12.2.0', 'ENVIRONMENT', 'GCC 12.2.0 required; found ' + version);
     const images = [];
-    for (const artifact of artifacts) {
+    for (const artifact of profile.artifacts) {
       const path = join(directory, artifact.name);
       const args = ['-std=c11', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-Wl,--build-id=sha1',
         '-fdebug-prefix-map=' + fixtureDirectory.replace(/\/$/, '') + '=bench', ...artifact.flags, artifact.source, '-o', path];
-      if (artifact.role === 'controller') args.push('-ldl');
+      if (artifact.linkDl || artifact.role === 'controller') args.push('-ldl');
       await compiler(args, fixtureDirectory);
       await chmod(path, artifact.role === 'controller' ? 0o500 : 0o400);
       images.push({ role: artifact.role, path, ...(await fingerprint(path)) });
     }
-    return await callback({ directory, images, controller: images.find(({ role }) => role === 'controller') });
+    const bench = {
+      directory,
+      generation: profile.id,
+      profile,
+      images,
+      controller: images.find(({ role }) => role === 'controller'),
+    };
+    return await callback(bench);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
-

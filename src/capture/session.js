@@ -122,14 +122,19 @@ function elapsed(start) {
   return Math.round((performance.now() - start) * 1000) / 1000;
 }
 
-export async function captureRun(bench, condition, { timeoutMs = 3000 } = {}) {
+export async function captureRun(bench, condition, { timeoutMs = 3000, injections = {} } = {}) {
   checkCondition(condition);
   whole(timeoutMs, 100, 30_000, 'checkpoint timeout');
   const artifacts = parseInventory(bench);
   const started = performance.now();
+  const env = { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' };
+  // Injection knobs are only read by the second-generation firmware; the
+  // legacy controller ignores them and its protocol is unchanged.
+  if (injections.quality) env.VENT_TRACE_QUALITY = injections.quality;
+  if (injections.basis) env.VENT_TRACE_BASIS = injections.basis;
   const child = spawn(bench.controller.path, [condition], {
     cwd: bench.directory,
-    env: { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' },
+    env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const channel = checkpointChannel(child, timeoutMs);
